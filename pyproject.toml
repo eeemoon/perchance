@@ -6,13 +6,21 @@ build-backend = "poetry.core.masonry.api"
 name = "perchance"
 version = "0.1.0"
 homepage = "https://github.com/eeemoon/perchance"
-description = "Unofficial Python API for Perchance."
+description = "Unofficial Python API for Perchance, through its official embeds in a Camoucat browser."
 authors = ["EeeMoon"]
 license = "MIT"
 readme = "README.md"
 include = ["pyproject.toml", "LICENSE"]
 
 [tool.poetry.dependencies]
-python = "^3.11"
-aiofiles = "^25.1.0"
-playwright = "^1.57.0"
+python = ">=3.11,<3.15"
+camoucat = { version = "^0.5.12", extras = ["geoip"] }
+playwright = ">=1.57,<1.63"
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=8"
+pytest-asyncio = ">=0.24"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

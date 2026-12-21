@@ -1,2 +1,2 @@
-aiofiles==25.1.0
-playwright==1.57.0
+camoucat[geoip]>=0.5.12
+playwright>=1.57,<1.63

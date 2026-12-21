@@ -1,49 +1,56 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
-import random
-from typing import Any, Literal
-from urllib.parse import urljoin
-
-import aiofiles
+import os
+import re
+import sys
+import time
+import uuid
+from typing import Literal
 
 from . import errors
+from ._embed import (
+    IMAGE_ORIGIN,
+    embed_failure,
+    is_cloudflare_challenge,
+    open_embed_host,
+    read_embed_text,
+    read_image,
+    read_state,
+    summarize,
+)
 from .generator import Generator
 
+_RESOLUTIONS = {
+    "portrait": "512x768",
+    "square": "768x768",
+    "landscape": "768x512",
+}
+_DEFAULT_GUIDANCE_SCALE = 7.0
+"""text-to-image-plugin's default."""
+_MAX_PROMPT_LENGTH = 4000
+"""The server uses the first 4000 characters of a prompt (text-to-image-plugin)."""
+_DEBUG = os.environ.get("PERCHANCE_DEBUG", "").lower() in ("1", "true")
+"""PERCHANCE_DEBUG=1: print the embed's status every 10 s to stderr."""
 
-def _find_proxy_download(value: Any) -> str | None:
-    """Find the proxy image download path or token in a generate response."""
-    if isinstance(value, str):
-        if "downloadTemporaryImageViaProxy" in value:
-            return value
-        if value.startswith("v1.") and len(value) > 80:
-            return f"/downloadTemporaryImageViaProxy?t={value}"
-        return None
 
-    if isinstance(value, dict):
-        for item in value.values():
-            result = _find_proxy_download(item)
-            if result:
-                return result
-        return None
-
-    if isinstance(value, list):
-        for item in value:
-            result = _find_proxy_download(item)
-            if result:
-                return result
-
-    return None
+def _data_url_type(data_url: str) -> tuple[str, str]:
+    """(mime type, file extension) of an image data URL."""
+    match = re.match(r"data:([^;,]+)", data_url)
+    mime = match.group(1).lower() if match else "image/jpeg"
+    sub = mime.split("/")[-1]
+    ext = "jpg" if sub == "jpeg" else re.sub(r"[^a-z0-9]", "", sub) or "jpg"
+    return mime, ext
 
 
 class ImageResult:
     """Image generation result."""
 
     def __init__(
-        self, 
-        *, 
-        generator: ImageGenerator,
+        self,
+        *,
         image_id: str,
         file_extension: str,
         seed: int,
@@ -53,16 +60,14 @@ class ImageResult:
         guidance_scale: float,
         negative_prompt: str | None,
         maybe_nsfw: bool,
-        proxy_download: str | None = None,
+        data_url: str,
     ) -> None:
-        self._generator: ImageGenerator = generator
-
         self.image_id: str = image_id
         """Image ID."""
         self.file_extension: str = file_extension
         """File extension."""
         self.seed: int = seed
-        """Generation seed."""
+        """Generation seed (the one the server used)."""
         self.prompt: str = prompt
         """Image prompt."""
         self.width: int = width
@@ -74,10 +79,10 @@ class ImageResult:
         self.negative_prompt: str | None = negative_prompt
         """Negative prompt."""
         self.maybe_nsfw: bool = maybe_nsfw
-        """Whether the image may be NSFW."""
-        self.proxy_download: str | None = proxy_download
-        """Proxy download URL or token returned by Perchance, when available."""
-    
+        """Whether the image may be NSFW (the embed doesn't report it: always False)."""
+        self.data_url: str = data_url
+        """The image as a data URL, as the embed delivers it."""
+
     def __str__(self) -> str:
         return f"{self.image_id}.{self.file_extension}"
 
@@ -87,80 +92,42 @@ class ImageResult:
         return self.width, self.height
 
     async def download(self) -> io.BytesIO:
-        """Download the image."""
-        urls = []
-        if self.proxy_download:
-            urls.append(urljoin(self._generator.BASE_URL + "/", self.proxy_download))
-        urls.append(
-            f"{self._generator.BASE_URL}/downloadTemporaryImage"
-            f"?imageId={self.image_id}"
-        )
+        """The image bytes. The embed delivers them inline, so this needs no network."""
+        _, sep, data = self.data_url.partition(",")
+        if not sep:
+            raise errors.ConnectionError("Malformed image data URL")
+        return io.BytesIO(base64.b64decode(data))
 
-        async with await self._generator._context.new_page() as page:
-            await page.goto(
-                f"{self._generator.BASE_URL}/verifyUser"
-                f"?thread=0"
-                f"&__cacheBust={random.random()}"
-            )
-            
-            response_data = await page.evaluate("""
-                async (urls) => {
-                    const failures = [];
-
-                    for (const url of urls) {
-                        const response = await fetch(url);
-                        if (!response.ok) {
-                            failures.push(`${response.status} ${url}`);
-                            continue;
-                        }
-
-                        const blob = await response.blob();
-
-                        const base64 = await new Promise(resolve => {
-                            const reader = new FileReader();
-                            reader.onloadend = () => {
-                                resolve(reader.result.split(",")[1]);
-                            };
-                            reader.readAsDataURL(blob);
-                        });
-
-                        return { ok: true, data: base64 };
-                    }
-
-                    return { ok: false, failures };
-                }
-                """, urls)
-                            
-            if not response_data['ok']:
-                raise errors.ConnectionError(
-                    f"Failed to download image: {response_data['failures']}"
-                )
-            
-            data = base64.b64decode(response_data['data'])
-            return io.BytesIO(data)
- 
-    async def save(self, filename: str | None = None) -> None:
-        """Download and save the image.
+    async def save(self, filename: str | None = None) -> str:
+        """Save the image and return the file name.
 
         Parameters
         ----------
         filename: str | None
-            Name of the output file.
+            Name of the output file. Default: ``<image_id>.<file_extension>``.
         """
-        file = filename or f"{self.image_id}.{self.file_ext}" 
+        file = filename or str(self)
+        data = (await self.download()).getvalue()
+        await asyncio.to_thread(_write_file, file, data)
+        return file
 
-        async with aiofiles.open(file, 'wb') as f:
-            img = await self.download()
-            await f.write(img.read())
-            
+
+def _write_file(file: str, data: bytes) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(file)), exist_ok=True)
+    with open(file, "wb") as f:
+        f.write(data)
+
 
 class ImageGenerator(Generator):
-    """AI image generator"""
+    """AI image generator.
+
+    Runs through Perchance's official image embed, hosted by a stand-in for
+    text-to-image-plugin. Since late 2026 the server requires every prompt to be
+    encoded in the browser by the embed's parent page (``text_encoding_required``
+    otherwise); the host page runs Perchance's own encoder for that.
+    """
 
     BASE_URL = "https://image-generation.perchance.org/api"
-
-    def __init__(self) -> None:
-        super().__init__()
 
     async def image(
         self,
@@ -168,8 +135,9 @@ class ImageGenerator(Generator):
         *,
         negative_prompt: str | None = None,
         seed: int = -1,
-        shape: Literal['portrait', 'square', 'landscape'] = 'square',
-        guidance_scale: float = 7.0
+        shape: Literal["portrait", "square", "landscape"] = "square",
+        guidance_scale: float = _DEFAULT_GUIDANCE_SCALE,
+        timeout: float = 240.0,
     ) -> ImageResult:
         """
         Generate image.
@@ -181,88 +149,94 @@ class ImageGenerator(Generator):
         negative_prompt: str | None
             Things you do NOT want to see in the image.
         seed: int
-            Generation seed.
+            Generation seed; ``-1`` for random (the result's ``seed`` is the one used).
         shape: str
             Image shape. Can be either `portrait`, `square` or `landscape`.
         guidance_scale: float
-            Accuracy of the prompt in range `1-30`. 
+            Accuracy of the prompt in range `1-30`.
+        timeout: float
+            Overall deadline in seconds.
         """
-        if shape == 'portrait':
-            resolution = '512x768'
-        elif shape == 'square':
-            resolution = '768x768'
-        elif shape == 'landscape':
-            resolution = '768x512'
-        else:
+        resolution = _RESOLUTIONS.get(shape)
+        if resolution is None:
             raise ValueError(f"Invalid shape: {shape}")
-      
-        await self._start()
+        clean_prompt = prompt.strip(" ,")[:_MAX_PROMPT_LENGTH]
+        if not clean_prompt:
+            raise ValueError("Prompt is empty")
+        width, height = (int(n) for n in resolution.split("x"))
+        request_id = str(uuid.uuid4())
 
-        async with await self._context.new_page() as page:
-            await page.goto(
-                f"{self.BASE_URL}/verifyUser"
-                f"?thread=0"
-                f"&__cacheBust={random.random()}"
+        context = await self._start()
+        async with await context.new_page() as page:
+            # The fields text-to-image-plugin puts in the embed's URL hash.
+            await open_embed_host(
+                page,
+                "image",
+                hash={
+                    "saveChannel": "ai-text-to-image-generator",
+                    "prompt": clean_prompt,
+                    "seed": seed,
+                    "resolution": resolution,
+                    "guidanceScale": guidance_scale,
+                    "defaultGuidanceScale": _DEFAULT_GUIDANCE_SCALE,
+                    "negativePrompt": negative_prompt or "",
+                    "requestId": request_id,
+                    "iframeId": "pc-embed",
+                    "hideGalleryButtons": True,
+                },
             )
 
-            content = await page.content()
+            started = time.monotonic()
+            last_debug = 0.0
+            challenge_seen = False
+            types: list[str] = []
+            while time.monotonic() - started < timeout:
+                state = await read_state(page)
+                if state:
+                    types = state["types"]
+                if state and state["done"]:
+                    if state["error"]:
+                        raise errors.AuthenticationError(f"Perchance image embed: {state['error']}")
+                    data_url = await read_image(page)
+                    if not data_url:
+                        raise errors.ConnectionError("Perchance image embed finished without image data")
+                    return ImageResult(
+                        image_id=request_id,
+                        file_extension=_data_url_type(data_url)[1],
+                        seed=state["seed"] if state["seed"] is not None else seed,
+                        prompt=clean_prompt,
+                        width=width,
+                        height=height,
+                        guidance_scale=guidance_scale,
+                        negative_prompt=negative_prompt,
+                        maybe_nsfw=False,
+                        data_url=data_url,
+                    )
 
-            key_entry = content.find('"userKey":"')
-            start_index = key_entry + len('"userKey":"')
-            end_index = content.find('"', start_index)
+                text = await read_embed_text(page, IMAGE_ORIGIN)
+                challenge_seen = challenge_seen or is_cloudflare_challenge(text)
+                if _DEBUG and time.monotonic() - last_debug >= 10:
+                    last_debug = time.monotonic()
+                    status = " ".join(text.split())[:160] or "(no text)"
+                    print(
+                        f"[perchance] {time.monotonic() - started:.0f}s image embed: {status} "
+                        f"| messages: {summarize(types)}",
+                        file=sys.stderr,
+                    )
+                # The embed reports its terminal errors in its page text ("Failed: text
+                # encoding refused.", ...): fail now with its own words, not at the deadline.
+                failed = embed_failure(text)
+                if failed:
+                    raise errors.AuthenticationError(
+                        f"Perchance image embed: {failed} (messages: {summarize(types)})"
+                    )
+                await asyncio.sleep(1)
 
-            if key_entry == -1 or end_index == -1:
-                if "too_many_requests" in content:
-                    raise errors.RateLimitError("Rate limit exceeded")
-                else:
-                    raise errors.AuthenticationError("Failed to retrieve user key")
-
-            key = content[start_index:end_index]
-
-            url = (
-                f"{self.BASE_URL}/generate"
-                f"?userKey={key}"
-                f"&requestId=aiImageCompletion{random.randint(0, 2**30)}"
-                f"&__cacheBust={random.random()}"
+        if challenge_seen:
+            raise errors.AuthenticationError(
+                f"Cloudflare's challenge on the image embed did not clear within {timeout:.0f}s "
+                "(IP or browser fingerprint flagged)"
             )
-            body = {
-                "generatorName": "ai-image-generator",
-                "channel": "ai-text-to-image-generator",
-                "subChannel": "public",
-                "prompt": prompt,
-                "negativePrompt": negative_prompt or "",
-                "seed": seed,
-                "resolution": resolution,
-                "guidanceScale": guidance_scale
-            }
-      
-            response = await page.evaluate("""
-                async ({ url, body }) => {
-                    const controller = new AbortController();
-                    window.abortFetch = () => controller.abort();
-
-                    const response = await fetch(url, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(body),
-                        signal: controller.signal
-                    });
-                                
-                    return await response.json();
-                }
-            """, {"url": url, "body": body})
-
-            return ImageResult(
-                generator=self,
-                image_id=response['imageId'],
-                file_extension=response['fileExtension'],
-                seed=response['seed'],
-                prompt=response['prompt'],
-                width=response['width'],
-                height=response['height'],
-                guidance_scale=response['guidanceScale'],
-                negative_prompt=response['negativePrompt'],
-                maybe_nsfw=response['maybeNsfw'],
-                proxy_download=_find_proxy_download(response),
-            )
-                        
+        raise errors.ConnectionError(
+            f"Perchance image embed did not finish within {timeout:.0f}s (messages: {summarize(types)})"
+        )
